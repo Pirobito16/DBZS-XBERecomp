@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring> // DBZS_TIMING_V21
 #include <map>
 #include <thread>
 #include <unordered_map>
@@ -24,8 +25,11 @@
 #include "gpu/texture.h"
 #include "gpu/vertex.h"
 #include "xdk/d3d8.h"
+#include "gpu/dbzs_letterbox_v11.h"
+#include "core/dbzs_fps_v12.h" // DBZS_UNIFIED_V12 // DBZS_VIEWPORT_V11
 #include "xdk/hle.h"
 #include "xdk/layout.h"
+#include "gpu/dbzs_timestep_v16.h" // DBZS_TIMING_V21
 
 using namespace kernel;
 
@@ -613,6 +617,8 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
     }
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     g_presents++;
+    dbzs_v11::GuestFrameTick(); // DBZS_VIEWPORT_V11
+    dbzs_v12_fps::GuestTick(); // DBZS_UNIFIED_V12
     // the kept display is shown until the title presents its own
     kernel::SetSavedDataAddress(0);
     // the ramp an inlined SetGammaRamp left for the vertical blank that shows this swap
@@ -626,6 +632,55 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
     Walk(Dev(kDevPush));  // reports asked for at the end of the frame
     if (g_backend) g_backend->Present(SurfaceOf(g_buffers[1]));
     app::Pace();
+    // DBZS_SWAP_CLOCK_V38: measure completed frame intervals, including pacing.
+    // Keep native pause/slow-time clock writes when the timer advanced. Only
+    // the menu/fallback path needs replacement deltas after a swap.
+    {
+        using FrameClock = std::chrono::steady_clock;
+        static FrameClock::time_point previous{};
+        static uint32_t previous_native=0;
+        static bool valid_native=false;
+        const auto now=FrameClock::now();
+        const double elapsed=previous.time_since_epoch().count()!=0 ?
+            std::chrono::duration<double>(now-previous).count():0.0;
+        previous=now;
+        const double raw_limit=double(R32(0x003019B0u))*.001;
+        const double fallback=double(R32(0x00301974u))*.001;
+        const double raw=dbzs_v16::SampleFrameSeconds(elapsed,raw_limit,fallback);
+        dbzs_v16::PublishFrameSeconds(raw);
+        dbzs_v16::FrameTime().configured_cap.store(app::Get().fps_cap,std::memory_order_relaxed);
+        const uint32_t native=R32(0x00301968u);
+        const bool advanced=!valid_native||native!=previous_native;
+        previous_native=native;valid_native=true;
+        const uint32_t rate=dbzs_v16::CorrectedRate();
+        float dt=0;
+        if(dbzs_v16::HighFPSModeEnabled()) {
+            if(!advanced) {
+                dt=float(dbzs_v16::ModeSeconds(raw,R32(0x003019A4u),R32(0x003019A8u)));
+                uint32_t bits=0;std::memcpy(&bits,&dt,4);
+                if(R32(dbzs_v16::kDeltaAddress)!=bits) {
+                    W32(dbzs_v16::kDeltaAddress,bits);
+                    dbzs_v16::DeltaWrites().fetch_add(1,std::memory_order_relaxed);
+                }
+                W32(dbzs_v16::kSlowDeltaAddress,bits);
+            } else {
+                const uint32_t bits=R32(dbzs_v16::kDeltaAddress);
+                std::memcpy(&dt,&bits,4);
+            }
+        } else {
+            // v43: disabled means native guest clocks, including native 30 FPS.
+            const uint32_t bits=R32(dbzs_v16::kDeltaAddress);
+            std::memcpy(&dt,&bits,4);
+        }
+        dbzs_v16::SwapSyncCalls().fetch_add(1,std::memory_order_relaxed);
+        dbzs_v16::UpdateCalls().fetch_add(1,std::memory_order_relaxed);
+        dbzs_v16::AppliedRate().store(int(rate),std::memory_order_relaxed);
+        dbzs_v16::AppliedDelta().store(dt,std::memory_order_relaxed);
+        float slow=0;const uint32_t bits=R32(dbzs_v16::kSlowDeltaAddress);
+        std::memcpy(&slow,&bits,4);
+        dbzs_v16::ObservedSlowDelta().store(slow,std::memory_order_relaxed);
+        dbzs_v16::ObserveFrame();
+    }
     // like the XDK, the surfaces stay put and their memory rotates: titles keep back buffer pointers and copy its data
     uint32_t last = g_buffers[g_buffer_count - 1], data = R32(last + 4), lk = R32(last + 8);
     for (uint32_t i = g_buffer_count - 1; i > 0; i--) {
@@ -1394,6 +1449,7 @@ void Walk(uint32_t end) {
 HLE_STDCALL(D3DDevice_DrawVerticesUP, 4) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Walk(Dev(kDevPush));
+    SyncDeferred();
     DrawUp(a[0], a[1], HostPtr(a[2]), a[3]);
     return 0;
 }

@@ -1,3 +1,6 @@
+#include "app/dbzs_controls_v90.h"
+#include <atomic>
+#include "app/dbzs_menu_v69.h"
 // the host: window, message loop, crash dumps; the game is described by app::kGame
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -19,6 +22,7 @@
 #include <backends/imgui_impl_win32.h>
 
 #include "app/app.h"
+#include "app/dbzs_frame_pacer_v39.h"
 #include "core/input.h"
 #include "core/log.h"
 #include "gpu/backend.h"
@@ -34,6 +38,8 @@ namespace {
 HWND g_hwnd = nullptr;
 constexpr UINT kApplyDisplay = WM_APP + 1, kOpenWindow = WM_APP + 2;
 bool g_mode_changed = false;
+constexpr UINT kExitGame = WM_APP + 73;
+std::atomic<bool> g_exit_posted{false};
 bool g_apply_posted = false;  // a display apply is waiting in the queue or running
 
 // crash dump in CrashDumps beside the exe
@@ -42,6 +48,14 @@ LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* e) {
     if (kernel::Thread* t = kernel::Current(); e && t && t->ctx) {
         auto* r = e->ExceptionRecord;
         LOGE("exception %08lX at %p on guest thread %X", r->ExceptionCode, r->ExceptionAddress, t->id);
+        HMODULE fault_module = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(r->ExceptionAddress), &fault_module)) {
+            wchar_t module_path[MAX_PATH]{};
+            GetModuleFileNameW(fault_module, module_path, MAX_PATH);
+            LOGE("  module %ls + %llX", module_path,
+                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(r->ExceptionAddress) - reinterpret_cast<uintptr_t>(fault_module)));
+        }
         if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2) {
             uint64_t va = r->ExceptionInformation[1], g = uint64_t(reinterpret_cast<uintptr_t>(kernel::g_base));
             LOGE("  %s %llX, guest %08llX", r->ExceptionInformation[0] ? "write" : "read", (unsigned long long)va,
@@ -120,6 +134,19 @@ void ApplyNow() {
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if(msg==WM_INPUT){
+        RAWINPUT raw{};UINT size=sizeof(raw);
+        if(GetRawInputData(reinterpret_cast<HRAWINPUT>(lp),RID_INPUT,&raw,&size,sizeof(RAWINPUTHEADER))!=UINT(-1) &&
+           raw.header.dwType==RIM_TYPEMOUSE && (dbzs_controls::camera_active.load()||dbzs_controls::follow_active.load()) && GetForegroundWindow()==hwnd &&
+           !(raw.data.mouse.usFlags&MOUSE_MOVE_ABSOLUTE)){
+            dbzs_controls::mouse_x.fetch_add(float(raw.data.mouse.lLastX));
+            dbzs_controls::mouse_y.fetch_add(float(raw.data.mouse.lLastY));
+        }
+        return DefWindowProcW(hwnd,msg,wp,lp);
+    }
+    if(msg==WM_SETCURSOR && LOWORD(lp)==HTCLIENT && (dbzs_controls::camera_active.load()||dbzs_controls::follow_active.load()) && GetForegroundWindow()==hwnd){SetCursor(nullptr);return TRUE;}
+    if(msg==WM_KILLFOCUS){dbzs_controls::camera_active=false;dbzs_controls::follow_active=false;dbzs_controls::mouse_x=dbzs_controls::mouse_y=0;}
+
     {
         std::lock_guard lock(UiLock());
         if (ImGui::GetCurrentContext() && ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp)) return 1;
@@ -161,6 +188,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
             return 0;
+        case kExitGame:
+            // The renderer can still be presenting to this HWND. Terminate
+            // through the SDK exit path before DestroyWindow invalidates it.
+            LOGR("Native menu: confirmed Exit Game");
+            if (g_mode_changed) ChangeDisplaySettingsW(nullptr, 0);
+            kernel::Shutdown(0);
+            return 0;
         case WM_CLOSE:
             DestroyWindow(hwnd);
             return 0;
@@ -188,6 +222,14 @@ int Instance() {
 }
 
 void* Window() { return g_hwnd; }
+
+void RequestExit() {
+    if (g_exit_posted.exchange(true)) return;
+    if (!PostMessageW(g_hwnd, kExitGame, 0, 0)) {
+        g_exit_posted.store(false);
+        LOGR("Native menu: could not post Exit Game request");
+    }
+}
 
 std::recursive_mutex& UiLock() {
     static std::recursive_mutex m;
@@ -222,17 +264,14 @@ uint32_t RefreshRate() {
 
 void Pace() {
     using clock = std::chrono::steady_clock;
-    static clock::time_point next = clock::now();
-    uint32_t cap = Get().fps_cap;
-    if (cap == kFpsCapRefresh) cap = RefreshRate();
-    auto now = clock::now();
-    if (!cap) {
-        next = now;
-        return;
-    }
-    auto period = std::chrono::nanoseconds(1000000000ull / cap);
-    next += period;
-    if (next < now - period) next = now;
+    static dbzs_v39::Deadline deadline;
+    const uint32_t selected=Get().fps_cap;
+    const uint32_t cap=dbzs_v39::ResolveCap(selected,selected==kFpsCapRefresh?RefreshRate():0);
+    const auto now=clock::now();
+    const int64_t now_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+    const auto next=clock::time_point(std::chrono::duration_cast<clock::duration>(
+        std::chrono::nanoseconds(deadline.Advance(now_ns,cap,Get().vsync))));
+    if(!cap)return;
     while (clock::now() + std::chrono::milliseconds(2) < next) Sleep(1);
     while (clock::now() < next) std::this_thread::yield();
 }
@@ -270,6 +309,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     RegisterClassExW(&wc);
     app::g_hwnd = CreateWindowExW(0, wc.lpszClassName, app::kGame.title, WS_POPUP, 0, 0, 1280, 720,
                                   nullptr, nullptr, inst, nullptr);
+    RAWINPUTDEVICE camera_mouse{0x01,0x02,0,app::g_hwnd};
+    if(!RegisterRawInputDevices(&camera_mouse,1,sizeof(camera_mouse)))LOGW("Raw camera mouse unavailable: %lu",GetLastError());
     // behind a splash the window stays hidden until the game's first frame; handed over, it is set up hidden
     if (handover) {
         app::ApplyNow();
@@ -283,6 +324,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+    // Native Recomp Settings coexist with F9 tools and the F10 SDK test panel.
     ImGui_ImplWin32_Init(app::g_hwnd);
 
     input::Init();

@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <array>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -26,8 +27,47 @@ struct Settings {
     bool custom_textures = true;     // images in textures\replacement\ beside the exe replace the game's
     bool dump_textures = false;      // each texture once into textures\dumps\ beside the exe
     uint32_t texture_dump_format = 0;  // 0 PNG, 1 DDS
+    bool menu_mouse=true, keyboard_support=true, hide_boss_bars=true, skip_intro_videos=false, device_save_text=true;
+    bool infinite_super_saiyan=false, manual_super_saiyan=false, super_saiyan_hud=true;
+    bool aura_toggle=true,aura_auto=false;
+    bool aura_improvements=true;
+    bool transform_impact=true;
+    uint32_t aura_seconds=15,aura_fade=250;
+    uint32_t effects_budget=4;
+    bool hud_auto=true;
+    std::array<uint32_t,6> hud_x{500,500,500,500,500,500},hud_y{500,500,500,500,500,500},hud_scale{100,100,100,100,100,100};
+    bool free_camera=false;
+    bool manual_camera=false,camera_invert_x=false,camera_invert_y=false,camera_auto_center=true;
+    uint32_t camera_sensitivity=100,camera_key=0x77,target_mode=0;
+    uint32_t camera_distance=8;
+    uint32_t keyboard_seat=0; // Auto, player 1, player 2.
+    uint32_t button_prompts=0; // Auto, Keyboard, Controller
     std::string join_ip;                   // co-op: a host past the LAN the system link search also asks
 };
+
+// Bounds shared by settings-file loading and the recomp settings screen.
+inline void Normalize(Settings& s) {
+ if(uint32_t(s.display_mode)>2)s.display_mode=DisplayMode::Borderless;
+ if(!s.width||!s.height)s.width=s.height=0;
+ else {s.width=s.width<640?640:s.width>7680?7680:s.width;s.height=s.height<480?480:s.height>4320?4320:s.height;}
+ s.render_percent=s.render_percent<25?25:s.render_percent>300?300:s.render_percent;
+ if(s.fps_cap>10000)s.fps_cap=10000;
+ if(s.aniso>16)s.aniso=16;
+ if(s.aniso>1){uint32_t value=2;while(value<s.aniso)value*=2;s.aniso=value;}
+ s.aura_seconds=s.aura_seconds<1?1:s.aura_seconds>99?99:s.aura_seconds;
+ s.aura_fade=s.aura_fade<50?50:s.aura_fade>1000?1000:s.aura_fade;
+ if(s.effects_budget!=2&&s.effects_budget!=4&&s.effects_budget!=8)s.effects_budget=4;
+ for(unsigned i=0;i<6;++i){if(s.hud_x[i]>1000)s.hud_x[i]=1000;if(s.hud_y[i]>1000)s.hud_y[i]=1000;s.hud_scale[i]=s.hud_scale[i]<25?25:s.hud_scale[i]>250?250:s.hud_scale[i];}
+ s.camera_distance=s.camera_distance<2?2:s.camera_distance>30?30:s.camera_distance;
+ s.camera_sensitivity=s.camera_sensitivity<10?10:s.camera_sensitivity>400?400:s.camera_sensitivity;
+ if(s.camera_key<1||s.camera_key>254)s.camera_key=0x77;
+ for(unsigned reserved:{0x72u,0x73u,0x74u,0x75u,0x76u,0x78u,0x79u,0x7Au})if(s.camera_key==reserved)s.camera_key=0x77;
+ if(s.target_mode>1)s.target_mode=0;
+ if(s.keyboard_seat>2)s.keyboard_seat=0;
+ if(s.button_prompts>2)s.button_prompts=0;
+ if(s.texture_dump_format>1)s.texture_dump_format=1;
+ if(s.join_ip.size()>255)s.join_ip.resize(255);
+}
 
 Settings& Get();
 void Load();
@@ -35,6 +75,7 @@ void Save();
 void LogSettings();  // every setting, as the settings file has them
 void LogSystem();    // the machine and the settings, at a run's start
 void ApplyDisplay();  // any thread
+void RequestExit();   // any thread: close via the window thread before HWND teardown
 struct Mode {
     uint32_t width, height;
 };

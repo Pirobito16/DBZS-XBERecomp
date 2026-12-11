@@ -15,6 +15,8 @@ void Init();  // window thread, before boot; the game code window starts it earl
 uint16_t HeldOnAnyController();  // face buttons as XINPUT_GAMEPAD_A/B/X/Y masks, GameInfo::pad left out
 // the controller on that port, then GameInfo::pad
 Pad Poll(int port);
+bool TransformInputAllowed(); // Focus and SDK capture, independent of HUD visibility.
+Pad ReadGameState(int port); // A real XInputGetState read; excludes discovery/capability probes.
 void Rumble(int port, uint16_t left, uint16_t right);
 
 }  // namespace input

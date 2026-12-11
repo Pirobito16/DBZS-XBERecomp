@@ -5,6 +5,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "gpu/dbzs_mouse_ui_v89.h"
 #include <windows.h>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
@@ -36,6 +37,13 @@
 #include "gpu/ext.h"
 #include "gpu/shaders.h"
 #include "gpu/texture.h"
+#include "gpu/dbzs_coin_scanner.h"
+#include "gpu/dbzs_v7_tools.h" // DBZS_COMBINED_V7
+#include "gpu/dbzs_recomp_ui_v9.h"
+#include "gpu/dbzs_noclip_state_v64.h"
+#include "gpu/dbzs_debug_noclip_v63.h"
+#include "gpu/dbzs_player_noclip_v64.h"
+#include "gpu/dbzs_unified_v12.h" // DBZS_UNIFIED_V12 // DBZS_RECOMP_V9
 #include "gpu/texturedumper.h"
 #include "gpu/vertex.h"
 #include "kernel/kernel.h"
@@ -2612,7 +2620,14 @@ void D3D12Backend::SetTextureViewsAndSamplers(const State& s, const Assembled& a
     uint32_t views = EnsureViewSet(stages);
     if (views != binds_.views) cl_->SetGraphicsRootDescriptorTable(2, Gpu(srv_heap_.Get(), views, srv_inc_));
     binds_.views = views;
-    uint32_t samplers = EnsureStageSamplers(s, stages, AnyStageWraps(s) && UnitTexcoords(a));
+    // DBZS_TIMING_V21: A/B test for sharp diagonal seams in cloud/sky geometry.
+    // The legacy HUD-edge heuristic silently turns some wrapping samplers into clamp.
+    // Reversible: preserve_texture_wrap=false retains precisely the original behavior.
+    const bool would_auto_clamp = AnyStageWraps(s) && UnitTexcoords(a);
+    const bool preserve_wrap = dbzs_v9::Prefs().preserve_texture_wrap.load(std::memory_order_relaxed);
+    if (would_auto_clamp && preserve_wrap)
+        dbzs_v9::WrapBypassCount().fetch_add(1, std::memory_order_relaxed);
+    uint32_t samplers = EnsureStageSamplers(s, stages, would_auto_clamp && !preserve_wrap);
     if (samplers != binds_.samplers) cl_->SetGraphicsRootDescriptorTable(3, Gpu(smp_heap_.Get(), samplers, smp_inc_));
     binds_.samplers = samplers;
 }
@@ -3229,6 +3244,7 @@ void D3D12Backend::BlitFrame(Target& t) {
     float aspect = wide ? 16.0f / 9.0f : 4.0f / 3.0f;
     float w = float(bb_w_);
     float h = float(bb_h_);
+    if (dbzs_v9::Prefs().fill_output.load() && h > 0) aspect = w / h; // DBZS_RECOMP_V9
     float vw = std::min(w, h * aspect);
     float vh = vw / aspect;
     float uv[4] = {0, 0, 1, 1};
@@ -3246,7 +3262,33 @@ void D3D12Backend::RenderUi() {
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
+    dbzs_coin_scanner::Tick(); // DBZS_COIN_SCANNER_V5
+    dbzs_v7_tools::Tick(); // DBZS_COMBINED_V7
+    dbzs_v12::Tick();
+    dbzs_debug_noclip_v63::Tick();
+    dbzs_player_noclip_v64::Tick(); // DBZS_V64_PLAYER_NOCLIP // DBZS_NOCLIP_V63 // DBZS_UNIFIED_V12
+    // DBZS v19: keep native F9 menu, remove old always-visible diagnostic banner.
+    {
+        bool& dbzs_v4_visible = dbzs_pc::DebugOpen(); // shared F9/settings visibility
+        if (ImGui::IsKeyPressed(ImGuiKey_F9, false))
+            dbzs_v4_visible = !dbzs_v4_visible;
+        if (dbzs_v4_visible) {
+            ImGui::SetNextWindowPos(ImVec2(18.0f, 60.0f), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ImVec2(720.0f, 760.0f), ImGuiCond_Always);
+            ImGui::SetNextWindowBgAlpha(0.97f);
+            if (ImGui::Begin("DBZ Sagas - SDK Native Debug (F9)", &dbzs_v4_visible,
+                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse)) {
+                ImGui::TextUnformatted("F9: Z Coins and player XYZ tools");
+                dbzs_coin_scanner::DrawUi();
+                dbzs_debug_noclip_v63::Draw();
+                dbzs_player_noclip_v64::Draw(); // DBZS_COMBINED_V7
+            }
+            ImGui::End();
+        }
+    }
     if (app::kGame.ui) app::kGame.ui(fps_);
+    dbzs_v9::DrawOptions(fps_); // DBZS_RECOMP_V9
+    dbzs_mouse::Render(float(bb_w_),float(bb_h_),app::Widescreen(),dbzs_v9::Prefs().fill_output.load(),GetForegroundWindow()==static_cast<HWND>(app::Window()),dbzs_pc::block_input.load()||dbzs_features::capture_keyboard.load()||ImGui::GetIO().WantCaptureMouse);
     ImGui::Render();
     ID3D12DescriptorHeap* uh[] = {ui_heap_.Get()};
     cl_->SetDescriptorHeaps(1, uh);

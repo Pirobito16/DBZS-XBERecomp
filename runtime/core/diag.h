@@ -19,7 +19,7 @@ inline const std::filesystem::path& CaptureDir() {
 #else
         const char* v = std::getenv("XBE_CAPTURE_DIR");
 #endif
-        return v ? std::filesystem::path(v) : std::filesystem::path();
+        return (v && *v) ? std::filesystem::path(v) : std::filesystem::path("captures_dbzs"); // DBZS_UNIFIED_V12
     }();
     return dir;
 }

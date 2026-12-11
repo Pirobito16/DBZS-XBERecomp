@@ -1,5 +1,12 @@
 // controllers through SDL: Xbox, PlayStation and Switch pads read into the console controller's report
 #include "core/input.h"
+#include "app/dbzs_controls_v90.h"
+#include "core/dbzs_keyboard_v79.h"
+#include "app/dbzs_menu_v69.h"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 #include <algorithm>
 #include <iterator>
@@ -15,11 +22,30 @@ namespace input {
 
 namespace {
 
-// a controller takes the lowest free port when it is plugged in and keeps it until it is unplugged
 std::mutex g_lock;
 bool g_sdl = false;
 SDL_Gamepad* g_pads[4] = {};
+uint32_t pad_masks[4] = {};
+uint32_t keyboard_mask = 0;
 
+struct KeyboardRoute {
+    int player;
+    int reserved; // A dedicated keyboard displaces the pad at this port.
+};
+KeyboardRoute KeyboardAssignment() {
+    if (!dbzs_features::keyboard.load()) return {-1, -1};
+    switch (dbzs_features::keyboard_seat.load()) {
+    case 1: return {0, 0};
+    case 2: return {1, 1};
+    default: return {0, -1}; // Auto shares player one's report with the first pad.
+    }
+}
+int PhysicalSlot(int port,int keyboard) {
+    if(port<0||port>=4||port==keyboard)return -1;
+    int ordinal=keyboard>=0&&port>keyboard?port-1:port;
+    for(int slot=0;slot<4;++slot)if(g_pads[slot]&&ordinal--==0)return slot;
+    return -1;
+}
 void AddPad(SDL_JoystickID id) {
     for (SDL_Gamepad* pad : g_pads)
         if (pad && SDL_GetGamepadID(pad) == id) return;
@@ -35,6 +61,7 @@ void RemovePad(SDL_JoystickID id) {
         if (!g_pads[i] || SDL_GetGamepadID(g_pads[i]) != id) continue;
         SDL_CloseGamepad(g_pads[i]);
         g_pads[i] = nullptr;
+        pad_masks[i] = 0;
         LOGI("input: controller %d unplugged", i + 1);
     }
 }
@@ -77,6 +104,7 @@ void Init() {
     if (SDL_JoystickID* ids = SDL_GetGamepads(&count)) {
         for (int i = 0; i < count; i++) AddPad(ids[i]);
         SDL_free(ids);
+        if(count>0)dbzs_features::active_device=dbzs_features::Device::Gamepad;
     }
 }
 
@@ -85,7 +113,12 @@ Pad Poll(int port) {
     {
         std::lock_guard lock(g_lock);
         UpdatePads();
-        if (SDL_Gamepad* pad = port >= 0 && port < 4 ? g_pads[port] : nullptr) {
+        const auto route=KeyboardAssignment();
+        const int keyboard_port=route.player;
+        const bool menu=dbzs_features::menu_context.load()||dbzs_features::start_screen.load()||!dbzs_features::ss_gameplay.load();
+        bool gamepad_pressed=false;
+        const int slot=PhysicalSlot(port,route.reserved);
+        if (SDL_Gamepad* pad = slot>=0 ? g_pads[slot] : nullptr) {
             p.connected = true;
             constexpr SDL_GamepadButton kButtons[] = {
                 SDL_GAMEPAD_BUTTON_DPAD_UP,   SDL_GAMEPAD_BUTTON_DPAD_DOWN,  SDL_GAMEPAD_BUTTON_DPAD_LEFT,
@@ -107,10 +140,38 @@ Pad Poll(int port) {
             p.ly = int16_t(-1 - axis(SDL_GAMEPAD_AXIS_LEFTY));
             p.rx = int16_t(axis(SDL_GAMEPAD_AXIS_RIGHTX));
             p.ry = int16_t(-1 - axis(SDL_GAMEPAD_AXIS_RIGHTY));
+            const auto mask=dbzs_keyboard::ActionMask(p);
+            gamepad_pressed=(menu||port==0||port==keyboard_port)&&(mask&~pad_masks[slot]);
+            pad_masks[slot]=mask;
         }
+        if(keyboard_port<0)keyboard_mask=0;
+        if(port==keyboard_port||(keyboard_port>=0&&port==0&&menu)){
+            dbzs_keyboard::Keys keys{};const bool focused=GetForegroundWindow()==static_cast<HWND>(app::Window());
+            if(focused&&dbzs_features::keyboard.load()&&!dbzs_features::capture_keyboard.load()&&!dbzs_pc::block_input.load())
+                for(unsigned key:{0x26u,0x28u,0x25u,0x27u,0x1Bu,0x09u,0x20u,0x0Du,0x08u,0x11u,0x10u,0x12u,0x64u,0x66u,0x68u,0x62u,unsigned('W'),unsigned('A'),unsigned('S'),unsigned('D'),unsigned('E'),unsigned('J'),unsigned('K'),unsigned('F'),unsigned('Q'),unsigned('Z'),unsigned('C')})keys[key]=(GetAsyncKeyState(int(key))&0x8000)!=0;
+            const auto mask=dbzs_keyboard::Merge(p,keys,focused,dbzs_features::capture_keyboard.load()||dbzs_pc::block_input.load());
+            if(mask&~keyboard_mask)dbzs_features::active_device=dbzs_features::Device::Keyboard;
+            keyboard_mask=mask;
+        }
+        if(gamepad_pressed)dbzs_features::active_device=dbzs_features::Device::Gamepad;
     }
+
+    if(port==0){const bool allowed=TransformInputAllowed();
+        dbzs_controls::camera_key=allowed&&dbzs_features::keyboard.load()&&(GetAsyncKeyState(int(dbzs_controls::camera_shortcut.load()))&0x8000)!=0;}
+    if(port==0&&dbzs_features::menu_mouse.load())p.connected=true;
+    if(port==0)dbzs_features::ss_up_held=TransformInputAllowed()&&p.connected&&(p.buttons&1u);
     if (app::kGame.pad) app::kGame.pad(port, p);
     return p;
+}
+
+bool TransformInputAllowed() {
+    return GetForegroundWindow()==static_cast<HWND>(app::Window()) &&
+        !dbzs_features::capture_keyboard.load() && !dbzs_pc::block_input.load();
+}
+Pad ReadGameState(int port) {
+    // The native controller boundary reserves the shortcut after this report
+    // is delivered. Discovery/capability reads must never consume its edge.
+    return Poll(port);
 }
 
 uint16_t HeldOnAnyController() {
@@ -130,7 +191,8 @@ uint16_t HeldOnAnyController() {
 void Rumble(int port, uint16_t left, uint16_t right) {
     if (app::kGame.rumble) app::kGame.rumble(port, left, right);
     std::lock_guard lock(g_lock);
-    if (port >= 0 && port < 4 && g_pads[port]) SDL_RumbleGamepad(g_pads[port], left, right, 0);
+    const int slot=PhysicalSlot(port,KeyboardAssignment().reserved);
+    if(slot>=0&&g_pads[slot])SDL_RumbleGamepad(g_pads[slot],left,right,0);
 }
 
 }  // namespace input

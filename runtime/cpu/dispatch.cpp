@@ -10,6 +10,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -137,11 +139,292 @@ uint32_t KernelThunkAddress(uint32_t ordinal) { return kKernelThunkBase + ordina
 
 }  // namespace dispatch
 
+// DBZS_OBJECT_BOUNDARY_V35: observational F7 trace; no guest writes.
+#ifdef _WIN32
+namespace {
+struct DBZSObjectProbe {
+    std::mutex lock;
+    FILE* file = nullptr;
+    std::chrono::steady_clock::time_point start{};
+    uint64_t lines = 0, events = 0, session = 0;
+    uint32_t sequence = 0;
+    bool key_down = false;
+};
+DBZSObjectProbe g_object_probe;
+std::atomic<bool> g_object_probe_active{false};
+
+struct DBZSObjectStart {
+    std::string state_before;
+    bool valid = false, outer = false, arg0_valid = false;
+    uint64_t session = 0, begin_id = 0;
+    uint32_t caller = 0, target = 0, frame = 0, world = 0, actor = 0;
+    uint32_t esp = 0, ecx = 0, edi = 0, arg0 = 0;
+    uint32_t channel = UINT32_MAX, animation = 0, active = 0;
+    bool script = false;
+    uint32_t raw_ms = 0, effective_ms = 0, mode = 0, shift = 0;
+    float x = 0, y = 0, z = 0, dt = 0, slow_dt = 0;
+};
+
+bool DBZSProbeReadable(uint32_t address, uint32_t bytes) {
+    if (!bytes || uint64_t(address) + bytes > (uint64_t(1) << 32)) return false;
+    const uint32_t last = uint32_t(uint64_t(address) + bytes - 1) & ~(mem::kPage - 1);
+    for (uint32_t page = address & ~(mem::kPage - 1);; page += mem::kPage) {
+        if (!mem::IsCommitted(page)) return false;
+        if (page == last) return true;
+    }
+}
+bool DBZSProbeRead32(uint32_t address, uint32_t& value) {
+    if (!DBZSProbeReadable(address, 4)) return false;
+    value = kernel::R32(address);
+    return true;
+}
+float DBZSProbeFloat(uint32_t bits) {
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+bool DBZSProbePosition(uint32_t actor, float& x, float& y, float& z) {
+    if (!actor || actor > 0xFFFFFFFFu - 0x3Fu || !DBZSProbeReadable(actor + 0x34u, 12)) return false;
+    x = DBZSProbeFloat(kernel::R32(actor + 0x34u));
+    y = DBZSProbeFloat(kernel::R32(actor + 0x38u));
+    z = DBZSProbeFloat(kernel::R32(actor + 0x3Cu));
+    return std::isfinite(x) && std::isfinite(y) && std::isfinite(z);
+}
+std::string DBZSProbeSnapshot(uint32_t actor, uint32_t active) {
+    std::string result;
+    result.reserve(9000);
+    auto pointer = [](uint32_t p, uint32_t off) {
+        uint32_t value = 0;
+        if (!p || uint64_t(p) + off + 4 > (uint64_t(1) << 32) ||
+            !DBZSProbeRead32(p + off, value)) return uint32_t(0);
+        return value;
+    };
+    auto segment = [&](const char* name, uint32_t address, uint32_t size) {
+        char label[64]{};
+        std::snprintf(label, sizeof(label), "%s@%08X:", name, address);
+        if (!result.empty()) result += '|';
+        result += label;
+        if (!address || !DBZSProbeReadable(address, size)) { result += "unreadable"; return; }
+        constexpr char hex[] = "0123456789ABCDEF";
+        for (uint32_t i = 0; i < size; i += 4) {
+            const uint32_t word = kernel::R32(address + i);
+            for (uint32_t j = 0; j < 4; ++j) {
+                const uint32_t byte = (word >> (j * 8)) & 255u;
+                result += hex[byte >> 4]; result += hex[byte & 15];
+            }
+        }
+    };
+    segment("actor", actor, 0x740u);
+    segment("active", active, 0x180u);
+    segment("controller", pointer(active, 0x7Cu), 0x630u);
+    segment("animation", pointer(actor, 0x80u), 0x150u);
+    return result;
+}
+std::string DBZSProbeScriptSnapshot(uint32_t active,
+                                    uint32_t animation, uint32_t channel) {
+    std::string out;
+    auto read = [](uint32_t p, uint32_t off) {
+        uint32_t v = 0;
+        if (p && uint64_t(p) + off + 4 <= (uint64_t(1) << 32))
+            DBZSProbeRead32(p + off, v);
+        return v;
+    };
+    auto add = [&](const char* name, uint32_t p, uint32_t bytes) {
+        char label[64]{};
+        std::snprintf(label, sizeof(label), "%s@%08X:", name, p);
+        if (!out.empty()) out += '|';
+        out += label;
+        if (!p || !DBZSProbeReadable(p, bytes)) { out += "unreadable"; return; }
+        constexpr char hex[] = "0123456789ABCDEF";
+        for (uint32_t i = 0; i < bytes; i += 4) {
+            uint32_t word = kernel::R32(p + i);
+            for (unsigned j = 0; j < 4; ++j) {
+                unsigned b = (word >> (8 * j)) & 255u;
+                out += hex[b >> 4]; out += hex[b & 15];
+            }
+        }
+    };
+    const uint32_t script = channel < 3 ? read(animation, 0xF0u + 4u * channel) : 0;
+    const uint32_t ip = read(script, 0x0Cu);
+    // Native OverrideZVel writes active+0x80/+0x84; clip clocks are +0x108 onward.
+    add("active", active, 0x90u);
+    add("clip", animation && animation <= UINT32_MAX - 0x108u ? animation + 0x108u : 0, 0x3Cu);
+    add("script", script, 0x44u);
+    add("code", ip >= 4 ? ip - 4 : 0, 0x60u);
+    add("stack", read(script, 0x30u), 0x100u);
+    add("types", read(script, 0x34u), 0x40u);
+    return out;
+}
+bool DBZSProbeStateOrigin(uint32_t caller) {
+    return caller == 0x000A9BC4u || caller == 0x000A9BFCu || caller == 0x000A9DDBu;
+}
+bool DBZSProbeNestedOrigin(uint32_t caller) {
+    // Verified return addresses in the supplied generated/game/x86_recomp.32.cpp.
+    switch (caller) {
+        case 0x0015D67Bu:  // physics object vtable +0x64
+        case 0x0015D6BEu:  // physics object vtable +0x68, dt at ESP+4
+        case 0x0015D763u:  // physics object vtable +0x6C
+        case 0x0015D795u:  // alternate object +0x6C
+        case 0x0015D7AEu:  // object +0x70, remaining dt
+        case 0x000A9BC4u:  // selected active state +0x20
+        case 0x000A9BFCu:  // selected active state +0x24
+        case 0x000A9DDBu:  // selected active state +0x28
+        case 0x0015AE12u:  // object vtable +0x38
+        case 0x0015AE99u:  // object vtable +0x3C, main-delta substep at ESP+4
+        case 0x0015AEF2u:  // object vtable +0x40
+        case 0x0015AF10u:  // object vtable +0x34
+        case 0x0015BD44u:  // object vtable +0xA8, slow delta at ESP+4
+            return true;
+        default: return false;
+    }
+}
+void DBZSProbeClose() {
+    g_object_probe_active.store(false, std::memory_order_relaxed);
+    if (!g_object_probe.file) return;
+    std::fclose(g_object_probe.file);
+    g_object_probe.file = nullptr;
+    LOGR("DBZS v35: capture finished (%llu rows)",
+         static_cast<unsigned long long>(g_object_probe.lines));
+}
+void DBZSProbeHandleHotkey() {
+    std::lock_guard<std::mutex> lock(g_object_probe.lock);
+    const bool down = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
+    const bool pressed = down && !g_object_probe.key_down;
+    g_object_probe.key_down = down;
+    if (pressed) {
+        if (g_object_probe.file) DBZSProbeClose();
+        else {
+            SYSTEMTIME t{};
+            GetLocalTime(&t);
+            char path[160]{};
+            std::snprintf(path, sizeof(path),
+                "dbzs_object_boundary_v35_%04u%02u%02u_%02u%02u%02u_%03u_%03u.csv",
+                unsigned(t.wYear), unsigned(t.wMonth), unsigned(t.wDay),
+                unsigned(t.wHour), unsigned(t.wMinute), unsigned(t.wSecond),
+                unsigned(t.wMilliseconds), ++g_object_probe.sequence);
+            g_object_probe.file = std::fopen(path, "w");
+            if (g_object_probe.file) {
+                std::setvbuf(g_object_probe.file, nullptr, _IOFBF, 128 * 1024);
+                g_object_probe.start = std::chrono::steady_clock::now();
+                g_object_probe.lines = g_object_probe.events = 0;
+                ++g_object_probe.session;
+                std::fprintf(g_object_probe.file,
+                    "elapsed_ms,callsite,target,frame,dt,actor,x_before,z_before,x_after,z_after,distance,"
+                    "kind,world,esp,ecx,edi,arg0_valid,arg0_raw,arg0_float,raw_ms,effective_ms,"
+                    "slow_dt,slow_mode,shift,begin_id,end_id,after_valid,y_before,y_after,state_before,state_after,script_channel,opcode_result\n");
+                g_object_probe_active.store(true, std::memory_order_relaxed);
+                LOGR("DBZS v35: capture started: %s", path);
+            } else LOGE("DBZS v35: could not create %s", path);
+        }
+    }
+    if (g_object_probe.file && std::chrono::steady_clock::now() -
+        g_object_probe.start >= std::chrono::seconds(6)) DBZSProbeClose();
+}
+DBZSObjectStart DBZSProbeBefore(X86Context& ctx, uint32_t target) {
+    DBZSObjectStart s{};
+    uint32_t caller = 0;
+    // Guest runtime thread stacks are in 0xD0000000..0xDFFFFFFF; heap task stacks
+    // may be elsewhere. Check mapped pages instead of assuming a low address.
+    if (!DBZSProbeRead32(ctx.esp, caller)) return s;
+    s.outer = caller >= 0x00150FD0u && caller <= 0x0015158Cu;
+    s.script = caller == 0x001738D8u;
+    if (!s.outer && !s.script && !DBZSProbeNestedOrigin(caller)) return s;
+    if (s.outer) DBZSProbeHandleHotkey();
+    if (!g_object_probe_active.load(std::memory_order_relaxed)) return s;
+    if (!DBZSProbeRead32(0x003163DCu, s.world) || !s.world ||
+        s.world > 0xFFFFFFFFu - 0x277u ||
+        !DBZSProbeRead32(s.world + 0x244u, s.actor) ||
+        !DBZSProbeRead32(s.world + 0x274u, s.frame) ||
+        !DBZSProbePosition(s.actor, s.x, s.y, s.z)) return s;
+    uint32_t dt = 0, slow = 0;
+    if (!DBZSProbeRead32(0x00301984u, dt) || !DBZSProbeRead32(0x00301990u, slow) ||
+        !DBZSProbeRead32(0x00301974u, s.raw_ms) ||
+        !DBZSProbeRead32(0x00301978u, s.effective_ms) ||
+        !DBZSProbeRead32(0x003019A4u, s.mode) ||
+        !DBZSProbeRead32(0x003019A8u, s.shift)) return s;
+    if (s.script) {
+        uint32_t instance = 0, script = 0, ip_slot = 0;
+        if (ctx.esp > UINT32_MAX - 15u || s.actor > UINT32_MAX - 0x707u ||
+            !DBZSProbeRead32(ctx.esp + 4u, instance) ||
+            !DBZSProbeRead32(ctx.esp + 8u, s.channel) || s.channel >= 3 ||
+            !DBZSProbeRead32(ctx.esp + 12u, ip_slot) ||
+            !DBZSProbeRead32(s.actor + 0x80u, s.animation) || !s.animation || instance != s.animation ||
+            s.animation > UINT32_MAX - 0xFBu ||
+            !DBZSProbeRead32(s.animation + 0xF0u + 4u * s.channel, script) || !script ||
+            uint64_t(script) + 0x0Cu != ip_slot ||
+            !DBZSProbeRead32(s.actor + 0x704u, s.active) || !s.active) return s;
+        s.state_before = DBZSProbeScriptSnapshot(s.active, s.animation, s.channel);
+    }
+    if (DBZSProbeStateOrigin(caller)) {
+        uint32_t active = 0;
+        if (s.actor > 0xFFFFFFFFu - 0x707u ||
+            !DBZSProbeRead32(s.actor + 0x704u, active) || !active || active != ctx.ecx) return s;
+    }
+    if (caller == 0x000A9BFCu && target == 0x000CA170u)
+        s.state_before = DBZSProbeSnapshot(s.actor, ctx.ecx);
+    s.dt = DBZSProbeFloat(dt);
+    s.slow_dt = DBZSProbeFloat(slow);
+    s.caller = caller;
+    s.target = target;
+    s.esp = ctx.esp;
+    s.ecx = ctx.ecx;
+    s.edi = ctx.edi;
+    s.arg0_valid = ctx.esp <= 0xFFFFFFFFu - 7u && DBZSProbeRead32(ctx.esp + 4u, s.arg0);
+    std::lock_guard<std::mutex> lock(g_object_probe.lock);
+    if (!g_object_probe.file) return s;
+    s.session = g_object_probe.session;
+    s.begin_id = ++g_object_probe.events;
+    s.valid = true;
+    return s;
+}
+void DBZSProbeAfter(const DBZSObjectStart& s, const X86Context* result_ctx = nullptr) {
+    if (!s.valid) return;
+    float x = std::numeric_limits<float>::quiet_NaN();
+    float y = x, z = x;
+    uint32_t world = 0, selected = 0;
+    const bool after_valid = DBZSProbeRead32(0x003163DCu, world) && world == s.world &&
+        DBZSProbeRead32(s.world + 0x244u, selected) && selected == s.actor &&
+        DBZSProbePosition(s.actor, x, y, z);
+    const float distance = after_valid ? std::hypot(x - s.x, z - s.z) :
+        std::numeric_limits<float>::quiet_NaN();
+    // Keep every outer call and selected-player object call. For other objects,
+    // keep movement/invalid-state rows; discard unchanged rows to limit CSV size.
+    if (!s.outer && !s.script && !DBZSProbeStateOrigin(s.caller) && s.ecx != s.actor && after_valid && distance == 0 && y == s.y) return;
+    const std::string state_after = !s.state_before.empty() && after_valid ?
+        (s.script ? DBZSProbeScriptSnapshot(s.active, s.animation, s.channel) :
+                    DBZSProbeSnapshot(s.actor, s.ecx)) : std::string{};
+    std::lock_guard<std::mutex> lock(g_object_probe.lock);
+    if (!g_object_probe.file || s.session != g_object_probe.session) return;
+    const uint64_t end_id = ++g_object_probe.events;
+    const uint64_t ms = static_cast<uint64_t>(std::chrono::duration_cast<
+        std::chrono::milliseconds>(std::chrono::steady_clock::now() - g_object_probe.start).count());
+    std::fprintf(g_object_probe.file,
+        "%llu,%08X,%08X,%u,%.9g,%08X,%.9g,%.9g,%.9g,%.9g,%.9g,"
+        "%s,%08X,%08X,%08X,%08X,%u,%08X,%.9g,%u,%u,%.9g,%u,%u,%llu,%llu,%u,%.9g,%.9g",
+        static_cast<unsigned long long>(ms), s.caller, s.target, s.frame, s.dt, s.actor,
+        s.x, s.z, x, z, distance, s.script ? "script" : (s.outer ? "outer" : "object"), s.world, s.esp, s.ecx, s.edi,
+        unsigned(s.arg0_valid), s.arg0, DBZSProbeFloat(s.arg0), s.raw_ms, s.effective_ms,
+        s.slow_dt, s.mode, s.shift, static_cast<unsigned long long>(s.begin_id),
+        static_cast<unsigned long long>(end_id), unsigned(after_valid), s.y, y);
+    std::fprintf(g_object_probe.file, ",%s,%s,%u,%08X\n", s.state_before.c_str(), state_after.c_str(),
+        s.channel, s.script && result_ctx ? result_ctx->eax : 0u);
+    ++g_object_probe.lines;
+    if (ms >= 6000 || g_object_probe.lines >= 250000) DBZSProbeClose();
+}
+}  // namespace
+#endif
+
 void x86_icall(X86Context& ctx, uint8_t* base, uint32_t target) {
     ctx.last_icall = target;
     if (target >= g_lo && target < g_hi && g_continuation[target - g_lo]) throw X86Resume{target, ctx.esp};
     if (X86Func* f = dispatch::Find(target)) {
+#ifdef _WIN32
+        const DBZSObjectStart sample = DBZSProbeBefore(ctx, target);
+#endif
         f(ctx, base);
+#ifdef _WIN32
+        DBZSProbeAfter(sample, &ctx);
+#endif
         return;
     }
     if (target >= kKernelThunkBase && target < kKernelThunkBase + 400 * 4) {

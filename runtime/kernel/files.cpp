@@ -9,6 +9,8 @@
 #include "kernel/disc.h"
 #include "kernel/kernel.h"
 #include "kernel/exports.h"
+#include "core/dbzs_save_backups_v12.h" // DBZS_UNIFIED_V12
+#include "core/dbzs_v7_diag.h" // DBZS_COMBINED_V7
 
 namespace fs = std::filesystem;
 
@@ -193,6 +195,10 @@ std::string ReadCString(uint32_t va, size_t max) {
 void MountDefaults(const std::string& game_dir, const std::string& data_dir) {
     std::lock_guard<std::mutex> lock(g_links_lock);
     fs::path d = data_dir;
+    // DBZS_UNIFIED_V12: restore queued save backups BEFORE the Xbox title opens any save handles.
+    std::string dbzs_restore_note;
+    dbzs_v12_save::ApplyPending(d, dbzs_restore_note);
+    if (!dbzs_restore_note.empty()) LOGR("DBZS v12 save restore: %s", dbzs_restore_note.c_str());
     g_devices[kCdRom] = game_dir;
     g_devices["\\DEVICE\\HARDDISK0\\PARTITION1"] = d / "E";
     g_devices["\\DEVICE\\HARDDISK0\\PARTITION2"] = d / "C";
@@ -327,6 +333,7 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
     uint32_t root;
     std::string name = ObjectName(attrs, &root);
     Target t = Resolve(name, root);
+    if (dbzs_v7_diag::ShouldFileLog()) LOGR("DBZS_V7 CREATE: xbox=%s host=%s disp=%u opts=%08X", name.c_str(), t.host.c_str(), disposition, options);
     if (t.disc) return OpenOnDisc(t.entry, name, handle_out, iosb, disposition, options);
     const std::string& host = t.host;
     if (host.empty()) {
@@ -456,6 +463,7 @@ KERNEL_EXPORT(202, NtOpenFile, 6) {
 // I/O completes before the call returns: the status block is written, then the file object, the event and the
 // APC are signalled (GetOverlappedResult without an event waits on the file handle)
 static uint32_t Finish(File& f, uint32_t status, uint32_t n, uint32_t event, uint32_t apc, uint32_t apc_ctx, uint32_t iosb) {
+    if (dbzs_v7_diag::ShouldFileLog()) LOGR("DBZS_V7 IO_RESULT: status=%08X bytes=%u path=%s",status,n,f.xbox.c_str());
     IoStatus(iosb, status, n);
     SetEvent(f);
     Complete(event, apc, apc_ctx, iosb);
@@ -470,6 +478,7 @@ static uint64_t Offset(File& f, uint32_t off) {
 // pages is the FILE_SEGMENT_ELEMENT array for scatter and gather, 0 for one buffer
 static uint32_t Transfer(const Args& a, bool write, uint32_t pages) {
     uint32_t h = a[0], event = a[1], apc = a[2], apc_ctx = a[3], iosb = a[4], buf = a[5], len = a[6], off = a[7];
+    if (dbzs_v7_diag::ShouldFileLog()) LOGR("DBZS_V7 IO: %s h=%08X bytes=%u off=%08X",write?"WRITE":"READ",h,len,off);
     auto f = FileFromHandle(h);
     if (!f || (!f->fp && !f->entry)) return kInvalidHandle;
     if (write && f->entry) return kAccessDenied;
@@ -500,6 +509,7 @@ KERNEL_EXPORT(220, NtReadFileScatter, 8) { return Transfer(a, false, a[5]); }
 KERNEL_EXPORT(237, NtWriteFileGather, 8) { return Transfer(a, true, a[5]); }
 
 KERNEL_EXPORT(211, NtQueryInformationFile, 5) {
+    if (dbzs_v7_diag::ShouldFileLog()) LOGR("DBZS_V7 QUERY_INFO: handle=%08X class=%u len=%u",a[0],a[4],a[3]);
     uint32_t h = a[0], iosb = a[1], out = a[2], len = a[3], cls = a[4];
     auto f = FileFromHandle(h);
     if (!f) return kInvalidHandle;
@@ -545,6 +555,7 @@ KERNEL_EXPORT(211, NtQueryInformationFile, 5) {
 }
 
 KERNEL_EXPORT(226, NtSetInformationFile, 5) {
+    if (dbzs_v7_diag::ShouldFileLog()) LOGR("DBZS_V7 SET_INFO: handle=%08X class=%u",a[0],a[4]);
     uint32_t h = a[0], iosb = a[1], in = a[2], cls = a[4];
     auto f = FileFromHandle(h);
     if (!f) return kInvalidHandle;
@@ -588,6 +599,7 @@ KERNEL_EXPORT(226, NtSetInformationFile, 5) {
 }
 
 KERNEL_EXPORT(218, NtQueryVolumeInformationFile, 5) {
+    if (dbzs_v7_diag::ShouldFileLog()) LOGR("DBZS_V7 VOLUME: handle=%08X class=%u len=%u",a[0],a[4],a[3]);
     uint32_t iosb = a[1], out = a[2], len = a[3], cls = a[4];
     std::memset(HostPtr(out), 0, len);
     switch (cls) {
@@ -624,6 +636,7 @@ KERNEL_EXPORT(218, NtQueryVolumeInformationFile, 5) {
 }
 
 KERNEL_EXPORT(207, NtQueryDirectoryFile, 10) {
+    if (dbzs_v7_diag::ShouldFileLog()) LOGR("DBZS_V7 DIR: handle=%08X class=%u outlen=%u",a[0],a[7],a[6]);
     uint32_t h = a[0], event = a[1], apc = a[2], apc_ctx = a[3], iosb = a[4], out = a[5], len = a[6], cls = a[7],
              mask = a[8], restart = a[9];
     auto f = FileFromHandle(h);
@@ -693,6 +706,7 @@ KERNEL_EXPORT(195, NtDeleteFile, 1) {
 }
 
 KERNEL_EXPORT(198, NtFlushBuffersFile, 2) {
+    if (dbzs_v7_diag::ShouldFileLog()) LOGR("DBZS_V7 FLUSH: handle=%08X",a[0]);
     if (auto f = FileFromHandle(a[0]))
         if (f->fp) std::fflush(f->fp);
     IoStatus(a[1], kSuccess, 0);
@@ -730,6 +744,7 @@ static void ScsiPassThrough(uint32_t sptd) {
 }
 
 KERNEL_EXPORT(196, NtDeviceIoControlFile, 10) {
+    if (dbzs_v7_diag::ShouldFileLog()) LOGR("DBZS_V7 IOCTL: handle=%08X code=%08X outlen=%u",a[0],a[5],a[9]);
     uint32_t iosb = a[4], code = a[5], in = a[6], out = a[8], out_len = a[9];
     LOG_FIRST(16, "NtDeviceIoControlFile: code %08X", code);
     if (out && out_len) std::memset(HostPtr(out), 0, out_len);
